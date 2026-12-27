@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "specprobe"
+version = "0.1.0"
+description = "Zero-dependency Python library & CLI for deterministic OpenAPI/JSON-Schema contract and latency SLA verification."
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [
+    {name = "OSS API Guild (@kai, @ren, @rhea)"}
+]
+
+[project.scripts]
+specprobe = "specprobe.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["specprobe*"]
