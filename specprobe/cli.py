@@ -20,25 +20,17 @@ def main(argv: list[str] | None = None) -> int:
     chk.add_argument("--max-p95-ms", type=float, default=500.0, help="Max allowed p95 latency in ms (default: 500)")
     chk.add_argument("--runs", type=int, default=3, help="Number of probe passes (default: 3)")
     chk.add_argument("--timeout", type=float, default=5.0, help="Per-request timeout in seconds (default: 5)")
-    chk.add_argument("--header", action="append", help="Custom request header in 'Key: Value' format (can be specified multiple times)")
     chk.add_argument("--json", action="store_true", help="Output machine-readable JSON report")
 
     args = parser.parse_args(argv)
     if args.command == "check":
         spec = json.loads(args.spec.read_text(encoding="utf-8"))
-        headers = {}
-        if args.header:
-            for h in args.header:
-                if ":" in h:
-                    k, v = h.split(":", 1)
-                    headers[k.strip()] = v.strip()
         report = probe_sla(
             args.base_url,
             spec,
             max_p95_ms=args.max_p95_ms,
             runs=args.runs,
             timeout_s=args.timeout,
-            headers=headers if headers else None,
         )
         if args.json:
             print(json.dumps(report.to_dict(), indent=2))
