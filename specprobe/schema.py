@@ -53,10 +53,6 @@ def _check_type(value: Any, expected: str) -> bool:
     return True
 
 
-MAX_VALIDATION_DEPTH = 64
-MAX_PATTERN_LENGTH = 256
-
-
 def validate_json_schema(
     instance: Any,
     schema: dict[str, Any],
@@ -64,11 +60,8 @@ def validate_json_schema(
     root: dict[str, Any] | None = None,
     path: str = "$",
     _seen_refs: set[str] | None = None,
-    _depth: int = 0,
 ) -> list[ValidationError]:
     """Validate `instance` against `schema` and return a list of ValidationError."""
-    if _depth > MAX_VALIDATION_DEPTH:
-        return [ValidationError(path, f"maximum validation depth ({MAX_VALIDATION_DEPTH}) exceeded")]
     if root is None:
         root = schema
     if _seen_refs is None:
@@ -81,34 +74,7 @@ def validate_json_schema(
             target = _resolve_ref(schema["$ref"], root, set(_seen_refs))
         except ValueError as exc:
             return [ValidationError(path, str(exc))]
-    if "$ref" in schema:
-        try:
-            target = _resolve_ref(schema["$ref"], root, set(_seen_refs))
-        except ValueError as exc:
-            return [ValidationError(path, str(exc))]
-        # Merge sibling keywords if present (OpenAPI 3.1 / JSON Schema 2020-12 support)
-        # Validate target first, then validate sibling assertions
-        merged_errs = validate_json_schema(
-            instance,
-            target,
-            root=root,
-            path=path,
-            _seen_refs=_seen_refs | {schema["$ref"]},
-            _depth=_depth + 1,
-        )
-        if len(schema) > 1:
-            rest = {k: v for k, v in schema.items() if k != "$ref"}
-            merged_errs.extend(
-                validate_json_schema(
-                    instance,
-                    rest,
-                    root=root,
-                    path=path,
-                    _seen_refs=_seen_refs | {schema["$ref"]},
-                    _depth=_depth + 1,
-                )
-            )
-        return merged_errs
+        return validate_json_schema(instance, target, root=root, path=path, _seen_refs=_seen_refs | {schema["$ref"]})
 
     if "const" in schema and instance != schema["const"]:
         errors.append(ValidationError(path, f"expected const {schema['const']!r}, got {instance!r}"))
@@ -127,93 +93,46 @@ def validate_json_schema(
             errors.append(ValidationError(path, f"string length {len(instance)} < minLength {schema['minLength']}"))
         if "maxLength" in schema and len(instance) > schema["maxLength"]:
             errors.append(ValidationError(path, f"string length {len(instance)} > maxLength {schema['maxLength']}"))
-        if "pattern" in schema:
-            pat = schema["pattern"]
-            if not isinstance(pat, str) or len(pat) > MAX_PATTERN_LENGTH:
-                errors.append(ValidationError(path, f"pattern length exceeds limit ({MAX_PATTERN_LENGTH})"))
-            else:
-                try:
-                    if re.search(pat, instance) is None:
-                        errors.append(ValidationError(path, f"string does not match pattern {pat!r}"))
-                except re.error as exc:
-                    errors.append(ValidationError(path, f"invalid regex pattern {pat!r}: {exc}"))
+        if "pattern" in schema and re.search(schema["pattern"], instance) is None:
+            errors.append(ValidationError(path, f"string does not match pattern {schema['pattern']!r}"))
 
     if isinstance(instance, (int, float)) and not isinstance(instance, bool):
         if "minimum" in schema and instance < schema["minimum"]:
             errors.append(ValidationError(path, f"value {instance} < minimum {schema['minimum']}"))
         if "maximum" in schema and instance > schema["maximum"]:
             errors.append(ValidationError(path, f"value {instance} > maximum {schema['maximum']}"))
-        if "exclusiveMinimum" in schema:
-            ex_min = schema["exclusiveMinimum"]
-            if isinstance(ex_min, bool):
-                if ex_min and "minimum" in schema and instance <= schema["minimum"]:
-                    errors.append(ValidationError(path, f"value {instance} <= exclusiveMinimum {schema['minimum']}"))
-            elif instance <= ex_min:
-                errors.append(ValidationError(path, f"value {instance} <= exclusiveMinimum {ex_min}"))
-        if "exclusiveMaximum" in schema:
-            ex_max = schema["exclusiveMaximum"]
-            if isinstance(ex_max, bool):
-                if ex_max and "maximum" in schema and instance >= schema["maximum"]:
-                    errors.append(ValidationError(path, f"value {instance} >= exclusiveMaximum {schema['maximum']}"))
-            elif instance >= ex_max:
-                errors.append(ValidationError(path, f"value {instance} >= exclusiveMaximum {ex_max}"))
-        if "multipleOf" in schema:
-            mult = schema["multipleOf"]
-            if mult > 0:
-                quot = instance / mult
-                if abs(quot - round(quot)) > 1e-9:
-                    errors.append(ValidationError(path, f"value {instance} is not a multipleOf {mult}"))
 
     if isinstance(instance, list):
         if "minItems" in schema and len(instance) < schema["minItems"]:
             errors.append(ValidationError(path, f"array length {len(instance)} < minItems {schema['minItems']}"))
         if "maxItems" in schema and len(instance) > schema["maxItems"]:
             errors.append(ValidationError(path, f"array length {len(instance)} > maxItems {schema['maxItems']}"))
-        if schema.get("uniqueItems") is True:
-            # Check unique items
-            seen_items = []
-            for it in instance:
-                if it in seen_items:
-                    errors.append(ValidationError(path, f"array items must be unique, duplicate found: {it!r}"))
-                    break
-                seen_items.append(it)
         if "items" in schema and isinstance(schema["items"], dict):
             for idx, item in enumerate(instance):
-                errors.extend(validate_json_schema(item, schema["items"], root=root, path=f"{path}[{idx}]", _depth=_depth + 1))
+                errors.extend(validate_json_schema(item, schema["items"], root=root, path=f"{path}[{idx}]"))
 
     if isinstance(instance, dict):
-        if "minProperties" in schema and len(instance) < schema["minProperties"]:
-            errors.append(ValidationError(path, f"object properties count {len(instance)} < minProperties {schema['minProperties']}"))
-        if "maxProperties" in schema and len(instance) > schema["maxProperties"]:
-            errors.append(ValidationError(path, f"object properties count {len(instance)} > maxProperties {schema['maxProperties']}"))
         for req in schema.get("required", []):
             if req not in instance:
                 errors.append(ValidationError(path, f"missing required property {req!r}"))
         props = schema.get("properties", {})
-        additional_schema = schema.get("additionalProperties", True)
         for key, val in instance.items():
             if key in props:
-                errors.extend(validate_json_schema(val, props[key], root=root, path=f"{path}.{key}", _depth=_depth + 1))
-            elif additional_schema is False:
+                errors.extend(validate_json_schema(val, props[key], root=root, path=f"{path}.{key}"))
+            elif schema.get("additionalProperties") is False:
                 errors.append(ValidationError(f"{path}.{key}", "additionalProperties is false"))
-            elif isinstance(additional_schema, dict):
-                errors.extend(validate_json_schema(val, additional_schema, root=root, path=f"{path}.{key}", _depth=_depth + 1))
 
     if "allOf" in schema:
         for sub in schema["allOf"]:
-            errors.extend(validate_json_schema(instance, sub, root=root, path=path, _depth=_depth + 1))
+            errors.extend(validate_json_schema(instance, sub, root=root, path=path))
 
     if "anyOf" in schema:
-        if not any(not validate_json_schema(instance, sub, root=root, path=path, _depth=_depth + 1) for sub in schema["anyOf"]):
+        if not any(not validate_json_schema(instance, sub, root=root, path=path) for sub in schema["anyOf"]):
             errors.append(ValidationError(path, "value did not match anyOf schemas"))
 
     if "oneOf" in schema:
-        matches = sum(1 for sub in schema["oneOf"] if not validate_json_schema(instance, sub, root=root, path=path, _depth=_depth + 1))
+        matches = sum(1 for sub in schema["oneOf"] if not validate_json_schema(instance, sub, root=root, path=path))
         if matches != 1:
             errors.append(ValidationError(path, f"value matched {matches} schemas in oneOf (expected 1)"))
-
-    if "not" in schema:
-        if not validate_json_schema(instance, schema["not"], root=root, path=path):
-            errors.append(ValidationError(path, "value must not match schema specified in 'not'"))
 
     return errors
