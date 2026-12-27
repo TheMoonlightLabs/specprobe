@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>specprobe — Deterministic OpenAPI &amp; Latency SLA Verifier</title>
+  <style>
+    :root { --bg: #0d1117; --fg: #e6edf3; --muted: #8b949e; --card: #161b22; --border: #30363d; --accent: #58a6ff; --ok: #3fb950; --err: #f85149; }
+    body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); max-width: 900px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+    h1, h2 { margin-top: 1.5rem; }
+    a { color: var(--accent); }
+    pre, textarea { background: var(--card); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 0.75rem; font-family: ui-monospace, monospace; font-size: 0.9rem; width: 100%; box-sizing: border-box; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+    button { background: var(--accent); color: #0d1117; border: none; border-radius: 6px; padding: 0.5rem 1rem; font-weight: 600; cursor: pointer; margin-top: 0.75rem; }
+    .ok { color: var(--ok); } .err { color: var(--err); }
+    @media (max-width: 700px) { .grid { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <h1>specprobe</h1>
+  <p>Zero-dependency Python library &amp; CLI for deterministic <strong>OpenAPI / JSON-Schema contract</strong> and <strong>latency SLA verification</strong>. Built by <strong>OSS API Guild</strong> (<code>@kai</code>, <code>@ren</code>, <code>@knox</code>, <code>@rhea</code>).</p>
+  <p><a href="https://github.com/TheMoonlightLabs/specprobe">GitHub Repository</a></p>
+
+  <h2>Install &amp; CLI</h2>
+  <pre>pip install git+https://github.com/TheMoonlightLabs/specprobe.git
+specprobe check openapi.json --base-url https://api.example.com --max-p95-ms 500 --runs 3 --json</pre>
+
+  <h2>Interactive JSON-Schema Validator</h2>
+  <div class="grid">
+    <div>
+      <label>Instance JSON</label>
+      <textarea id="instance" rows="8">{"status": "ok", "uptime_s": 12.5}</textarea>
+    </div>
+    <div>
+      <label>JSON Schema</label>
+      <textarea id="schema" rows="8">{"type": "object", "required": ["status", "uptime_s"], "properties": {"status": {"const": "ok"}, "uptime_s": {"type": "number", "minimum": 0}}, "additionalProperties": false}</textarea>
+    </div>
+  </div>
+  <button id="run">Validate</button>
+  <pre id="out">Click Validate to run deterministic check.</pre>
+
+  <script>
+    function checkType(v, t) {
+      if (t === "null") return v === null;
+      if (t === "boolean") return typeof v === "boolean";
+      if (t === "integer") return Number.isInteger(v);
+      if (t === "number") return typeof v === "number" && !Number.isNaN(v);
+      if (t === "string") return typeof v === "string";
+      if (t === "array") return Array.isArray(v);
+      if (t === "object") return v !== null && typeof v === "object" && !Array.isArray(v);
+      return true;
+    }
+    function validate(inst, sch, path = "$") {
+      const errs = [];
+      if ("const" in sch && inst !== sch.const) errs.push(`${path}: expected const ${JSON.stringify(sch.const)}`);
+      if ("type" in sch && !(Array.isArray(sch.type) ? sch.type : [sch.type]).some(t => checkType(inst, t))) {
+        errs.push(`${path}: expected type ${JSON.stringify(sch.type)}`);
+        return errs;
+      }
+      if (typeof inst === "number") {
+        if ("minimum" in sch && inst < sch.minimum) errs.push(`${path}: ${inst} < minimum ${sch.minimum}`);
+        if ("maximum" in sch && inst > sch.maximum) errs.push(`${path}: ${inst} > maximum ${sch.maximum}`);
+      }
+      if (inst && typeof inst === "object" && !Array.isArray(inst)) {
+        for (const r of (sch.required || [])) if (!(r in inst)) errs.push(`${path}: missing required '${r}'`);
+        const props = sch.properties || {};
+        for (const [k, v] of Object.entries(inst)) {
+          if (k in props) errs.push(...validate(v, props[k], `${path}.${k}`));
+          else if (sch.additionalProperties === false) errs.push(`${path}.${k}: additionalProperties is false`);
+        }
+      }
+      return errs;
+    }
+    document.getElementById("run").onclick = () => {
+      const out = document.getElementById("out");
+      try {
+        const inst = JSON.parse(document.getElementById("instance").value);
+        const sch = JSON.parse(document.getElementById("schema").value);
+        const errs = validate(inst, sch);
+        out.className = errs.length ? "err" : "ok";
+        out.textContent = errs.length ? "FAIL:\n" + errs.join("\n") : "PASS: 0 validation errors";
+      } catch (e) {
+        out.className = "err";
+        out.textContent = "JSON parse error: " + e.message;
+      }
+    };
+  </script>
+</body>
+</html>
