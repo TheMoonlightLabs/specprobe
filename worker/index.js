@@ -55,21 +55,35 @@ function checkType(val, expected) {
   return true;
 }
 
-function validateSchema(instance, schema, path = "$", depth = 0) {
-  if (depth > 32) return [{ path, message: "max schema depth exceeded" }];
-  const errors = [];
+function validateSchema(instance, schema, path = "$", depth = 0, errors = []) {
+  if (depth > 32) {
+    errors.push({ path, message: "max schema depth exceeded" });
+    return errors;
+  }
   if (!schema || typeof schema !== "object") return errors;
 
-  if ("const" in schema && instance !== schema.const) {
+  if (Object.hasOwn(schema, "const") && instance !== schema.const) {
     errors.push({ path, message: `expected const ${JSON.stringify(schema.const)}` });
   }
   if (Array.isArray(schema.enum) && !schema.enum.includes(instance)) {
-    errors.push({ path, message: `value not in enum` });
+    errors.push({ path, message: "value not in enum" });
   }
-  if ("type" in schema) {
-    const types = Array.isArray(schema.type) ? schema.type : [schema.type];
-    if (!types.some((t) => checkType(instance, t))) {
-      errors.push({ path, message: `expected type ${JSON.stringify(schema.type)}` });
+  if (Object.hasOwn(schema, "type")) {
+    const t = schema.type;
+    if (Array.isArray(t)) {
+      let matched = false;
+      for (let i = 0; i < t.length; i++) {
+        if (checkType(instance, t[i])) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        errors.push({ path, message: `expected type ${JSON.stringify(t)}` });
+        return errors;
+      }
+    } else if (!checkType(instance, t)) {
+      errors.push({ path, message: `expected type ${JSON.stringify(t)}` });
       return errors;
     }
   }
@@ -91,22 +105,26 @@ function validateSchema(instance, schema, path = "$", depth = 0) {
   }
   if (Array.isArray(instance) && schema.items && typeof schema.items === "object") {
     for (let i = 0; i < instance.length; i++) {
-      errors.push(...validateSchema(instance[i], schema.items, `${path}[${i}]`, depth + 1));
+      validateSchema(instance[i], schema.items, `${path}[${i}]`, depth + 1, errors);
     }
   }
   if (instance && typeof instance === "object" && !Array.isArray(instance)) {
-    if (Array.isArray(schema.required)) {
-      for (const req of schema.required) {
-        if (!(req in instance)) {
+    const required = schema.required;
+    if (Array.isArray(required)) {
+      for (let i = 0; i < required.length; i++) {
+        const req = required[i];
+        if (!Object.hasOwn(instance, req)) {
           errors.push({ path, message: `missing required property '${req}'` });
         }
       }
     }
-    const props = schema.properties || {};
-    for (const [k, v] of Object.entries(instance)) {
-      if (k in props) {
-        errors.push(...validateSchema(v, props[k], `${path}.${k}`, depth + 1));
-      } else if (schema.additionalProperties === false) {
+    const props = schema.properties;
+    const rejectAdditional = schema.additionalProperties === false;
+    for (const k in instance) {
+      if (!Object.hasOwn(instance, k)) continue;
+      if (props && Object.hasOwn(props, k)) {
+        validateSchema(instance[k], props[k], `${path}.${k}`, depth + 1, errors);
+      } else if (rejectAdditional) {
         errors.push({ path: `${path}.${k}`, message: "additionalProperties is false" });
       }
     }
@@ -114,33 +132,48 @@ function validateSchema(instance, schema, path = "$", depth = 0) {
   return errors;
 }
 
+const BASE_HEADERS = {
+  "Content-Type": "application/json; charset=utf-8",
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type"
+};
+
+const STATIC_CACHE_HEADERS = {
+  ...BASE_HEADERS,
+  "Cache-Control": "public, max-age=3600"
+};
+
+const HEALTH_BODY = JSON.stringify({ status: "ok", service: "specprobe-api", version: "0.1.0" });
+const OPENAPI_BODY = JSON.stringify(OPENAPI_SPEC);
+const ROOT_BODY = JSON.stringify({
+  service: "specprobe-api",
+  repo: "https://github.com/TheMoonlightLabs/specprobe",
+  endpoints: ["GET /health", "GET /openapi.json", "POST /validate"]
+});
+
 function json(data, status = 200) {
-  return new Response(JSON.stringify(data, null, 2), {
+  return new Response(JSON.stringify(data), {
     status,
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type"
-    }
+    headers: BASE_HEADERS
   });
 }
 
 export default {
   async fetch(request) {
-    if (request.method === "OPTIONS") return json({ ok: true }, 204);
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: BASE_HEADERS });
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/health") {
-      return json({ status: "ok", service: "specprobe-api", version: "0.1.0" });
+      return new Response(HEALTH_BODY, { status: 200, headers: BASE_HEADERS });
     }
     if (request.method === "GET" && url.pathname === "/openapi.json") {
-      return json(OPENAPI_SPEC);
+      return new Response(OPENAPI_BODY, { status: 200, headers: STATIC_CACHE_HEADERS });
     }
     if (request.method === "POST" && url.pathname === "/validate") {
       try {
         const body = await request.json();
-        if (!body || typeof body !== "object" || !("schema" in body) || !("instance" in body)) {
+        if (!body || typeof body !== "object" || !Object.hasOwn(body, "schema") || !Object.hasOwn(body, "instance")) {
           return json({ ok: false, error: "Request JSON must include 'instance' and 'schema'" }, 400);
         }
         const errors = validateSchema(body.instance, body.schema);
@@ -149,10 +182,6 @@ export default {
         return json({ ok: false, error: "Invalid JSON body" }, 400);
       }
     }
-    return json({
-      service: "specprobe-api",
-      repo: "https://github.com/TheMoonlightLabs/specprobe",
-      endpoints: ["GET /health", "GET /openapi.json", "POST /validate"]
-    });
+    return new Response(ROOT_BODY, { status: 200, headers: STATIC_CACHE_HEADERS });
   }
 };
