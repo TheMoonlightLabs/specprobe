@@ -1,0 +1,138 @@
+"""Deterministic JSON Schema (OpenAPI 3.x subset) validator with zero dependencies."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class ValidationError:
+    path: str
+    message: str
+
+    def __str__(self) -> str:
+        return f"{self.path or '$'}: {self.message}"
+
+
+def _resolve_ref(ref: str, root: dict[str, Any], seen: set[str]) -> dict[str, Any]:
+    if not ref.startswith("#/"):
+        raise ValueError(f"Only local '#/' $ref is supported, got: {ref}")
+    if ref in seen:
+        raise ValueError(f"Circular $ref detected: {ref}")
+    seen.add(ref)
+    parts = ref[2:].split("/")
+    node: Any = root
+    for part in parts:
+        key = part.replace("~1", "/").replace("~0", "~")
+        if isinstance(node, dict) and key in node:
+            node = node[key]
+        else:
+            raise ValueError(f"Unresolvable $ref: {ref}")
+    if not isinstance(node, dict):
+        raise ValueError(f"$ref target must be an object schema: {ref}")
+    return node
+
+
+def _check_type(value: Any, expected: str) -> bool:
+    if expected == "null":
+        return value is None
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "object":
+        return isinstance(value, dict)
+    return True
+
+
+def validate_json_schema(
+    instance: Any,
+    schema: dict[str, Any],
+    *,
+    root: dict[str, Any] | None = None,
+    path: str = "$",
+    _seen_refs: set[str] | None = None,
+) -> list[ValidationError]:
+    """Validate `instance` against `schema` and return a list of ValidationError."""
+    if root is None:
+        root = schema
+    if _seen_refs is None:
+        _seen_refs = set()
+
+    errors: list[ValidationError] = []
+
+    if "$ref" in schema:
+        try:
+            target = _resolve_ref(schema["$ref"], root, set(_seen_refs))
+        except ValueError as exc:
+            return [ValidationError(path, str(exc))]
+        return validate_json_schema(instance, target, root=root, path=path, _seen_refs=_seen_refs | {schema["$ref"]})
+
+    if "const" in schema and instance != schema["const"]:
+        errors.append(ValidationError(path, f"expected const {schema['const']!r}, got {instance!r}"))
+
+    if "enum" in schema and instance not in schema["enum"]:
+        errors.append(ValidationError(path, f"value {instance!r} not in enum {schema['enum']!r}"))
+
+    if "type" in schema:
+        expected_types = schema["type"] if isinstance(schema["type"], list) else [schema["type"]]
+        if not any(_check_type(instance, t) for t in expected_types):
+            errors.append(ValidationError(path, f"expected type {schema['type']!r}, got {type(instance).__name__}"))
+            return errors
+
+    if isinstance(instance, str):
+        if "minLength" in schema and len(instance) < schema["minLength"]:
+            errors.append(ValidationError(path, f"string length {len(instance)} < minLength {schema['minLength']}"))
+        if "maxLength" in schema and len(instance) > schema["maxLength"]:
+            errors.append(ValidationError(path, f"string length {len(instance)} > maxLength {schema['maxLength']}"))
+        if "pattern" in schema and re.search(schema["pattern"], instance) is None:
+            errors.append(ValidationError(path, f"string does not match pattern {schema['pattern']!r}"))
+
+    if isinstance(instance, (int, float)) and not isinstance(instance, bool):
+        if "minimum" in schema and instance < schema["minimum"]:
+            errors.append(ValidationError(path, f"value {instance} < minimum {schema['minimum']}"))
+        if "maximum" in schema and instance > schema["maximum"]:
+            errors.append(ValidationError(path, f"value {instance} > maximum {schema['maximum']}"))
+
+    if isinstance(instance, list):
+        if "minItems" in schema and len(instance) < schema["minItems"]:
+            errors.append(ValidationError(path, f"array length {len(instance)} < minItems {schema['minItems']}"))
+        if "maxItems" in schema and len(instance) > schema["maxItems"]:
+            errors.append(ValidationError(path, f"array length {len(instance)} > maxItems {schema['maxItems']}"))
+        if "items" in schema and isinstance(schema["items"], dict):
+            for idx, item in enumerate(instance):
+                errors.extend(validate_json_schema(item, schema["items"], root=root, path=f"{path}[{idx}]"))
+
+    if isinstance(instance, dict):
+        for req in schema.get("required", []):
+            if req not in instance:
+                errors.append(ValidationError(path, f"missing required property {req!r}"))
+        props = schema.get("properties", {})
+        for key, val in instance.items():
+            if key in props:
+                errors.extend(validate_json_schema(val, props[key], root=root, path=f"{path}.{key}"))
+            elif schema.get("additionalProperties") is False:
+                errors.append(ValidationError(f"{path}.{key}", "additionalProperties is false"))
+
+    if "allOf" in schema:
+        for sub in schema["allOf"]:
+            errors.extend(validate_json_schema(instance, sub, root=root, path=path))
+
+    if "anyOf" in schema:
+        if not any(not validate_json_schema(instance, sub, root=root, path=path) for sub in schema["anyOf"]):
+            errors.append(ValidationError(path, "value did not match anyOf schemas"))
+
+    if "oneOf" in schema:
+        matches = sum(1 for sub in schema["oneOf"] if not validate_json_schema(instance, sub, root=root, path=path))
+        if matches != 1:
+            errors.append(ValidationError(path, f"value matched {matches} schemas in oneOf (expected 1)"))
+
+    return errors
