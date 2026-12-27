@@ -135,6 +135,7 @@ def probe_endpoint(
     allow_private: bool = True,
     max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     follow_redirects: bool = False,
+    headers: dict[str, str] | None = None,
 ) -> ProbeResult:
     """Probe a single HTTP endpoint and validate status + JSON schema."""
     url = base_url.rstrip("/") + "/" + path.lstrip("/")
@@ -145,7 +146,10 @@ def probe_endpoint(
         latency_ms = (time.perf_counter() - t0) * 1000.0
         return ProbeResult(method=method.upper(), path=path, ok=False, status=None, latency_ms=round(latency_ms, 2), errors=[str(exc)])
 
-    req = urllib.request.Request(url, method=method.upper(), headers={"Accept": "application/json"})
+    req_headers = {"Accept": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, method=method.upper(), headers=req_headers)
     opener = urllib.request.build_opener() if follow_redirects else urllib.request.build_opener(_NoRedirectHandler())
     status: int | None = None
     body_bytes = b""
@@ -171,14 +175,18 @@ def probe_endpoint(
     if status != expected_status:
         errors.append(f"expected status {expected_status}, got {status}")
 
+    # Validate schema if response status matches expected or is 2xx
     if schema is not None and method.upper() != "HEAD":
-        try:
-            payload = json.loads(body_bytes.decode("utf-8"))
-        except Exception as exc:
-            errors.append(f"invalid JSON response: {exc}")
-        else:
-            val_errs = validate_json_schema(payload, schema, root=root_spec or schema)
-            errors.extend(str(e) for e in val_errs)
+        if not body_bytes and expected_status != 204:
+            errors.append("expected JSON response body but received empty body")
+        elif body_bytes:
+            try:
+                payload = json.loads(body_bytes.decode("utf-8"))
+            except Exception as exc:
+                errors.append(f"invalid JSON response: {exc}")
+            else:
+                val_errs = validate_json_schema(payload, schema, root=root_spec or schema)
+                errors.extend(str(e) for e in val_errs)
 
     return ProbeResult(
         method=method.upper(),
@@ -206,6 +214,7 @@ def probe_sla(
     max_p95_ms: float = 500.0,
     runs: int = 3,
     timeout_s: float = 5.0,
+    headers: dict[str, str] | None = None,
 ) -> SlaReport:
     """Run deterministic contract + latency SLA verification across all OpenAPI GET/HEAD endpoints."""
     endpoints = parse_openapi(spec)
@@ -221,6 +230,7 @@ def probe_sla(
                     schema=ep.schema,
                     root_spec=spec,
                     timeout_s=timeout_s,
+                    headers=headers,
                 )
             )
     latencies = [r.latency_ms for r in results]
